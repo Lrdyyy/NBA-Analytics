@@ -3,7 +3,8 @@
    Court units are feet, basket at (0,0), baseline at y = -4.75, NBA "left" side = negative x. */
 {
 const H = window.HB, PL = H.plx;
-const S = PL.shots = { mode: 'vol', dots: false };
+const S = PL.shots = { mode: 'vol', made: true, miss: true };
+S.WOOD = { floor: '#d6a878', paint: '#b98a5e', line: '#f7efe4', make: '#2f6fd6', miss: '#e0483b', hot: '#e8735f' };
 
 S.ZONES = [
   { id: 0, name: 'At the rim', title: 'At the rim', short: 'Rim', lx: 0, ly: 1.2 },
@@ -56,6 +57,19 @@ S.verdict = (T) => {
 
 S.pct = (v) => (v == null ? '—' : v.toFixed(1) + '%');
 
+/* Hot spot: the 5-ft circle that holds the most of his shots (makes + misses), centred on those shots */
+S.hotSpot = (shots, R = 5) => {
+  const pts = shots.filter((sh) => sh[3] >= 0).map((sh) => [sh[0] / 10, sh[1] / 10, sh[2]]);
+  if (pts.length < 3) return null;
+  let best = null;
+  pts.forEach(([x, y]) => {
+    const near = pts.filter(([a, b]) => (a - x) ** 2 + (b - y) ** 2 <= R * R);
+    if (!best || near.length > best.length) best = near;
+  });
+  const cx = d3.mean(best, (p) => p[0]), cy = d3.mean(best, (p) => p[1]);
+  return { x: cx, y: cy, r: R, n: best.length, made: d3.sum(best, (p) => p[2]) };
+};
+
 /* Zone shapes in court feet, as SVG path strings once projected */
 S.courtSvg = (root, W) => {
   const s = W / 50, Hh = (S.Y1 - S.Y0) * s;
@@ -98,13 +112,24 @@ S.courtSvg = (root, W) => {
   return { s, Hh, X, Y, zonePath, lines: { three, paint, court }, clipCourt: cl.court };
 };
 
+S.notReady = (el) => {
+  const st = dash.data('shots').status;
+  if (st === 'loading') { el.append(H.el('p', 'sub', 'Loading shot locations…')); return true; }
+  if (!S.data()) { el.append(H.el('p', 'sub', 'Shot locations aren\'t loaded yet — add data/shots_last10.json (run tools/fetch_shots.py) to turn this chart on.')); return true; }
+  return false;
+};
+S.HE = { his: 'his', where: 'Where he shoots', most: 'he shoots' };
 S.render = (el, team, player, dates, title) => {
   el.replaceChildren();
-  const st = dash.data('shots').status;
-  if (st === 'loading') { el.append(H.el('p', 'sub', 'Loading shot locations…')); return; }
-  if (!S.data()) { el.append(H.el('p', 'sub', 'Shot locations aren\'t loaded yet — add data/shots_last10.json (run tools/fetch_shots.py) to turn this chart on.')); return; }
+  if (S.notReady(el)) return;
   const P = S.find(team, player);
   if (!P || !P.s.length) { el.append(H.el('p', 'sub', `No shot locations on file for ${player} in these games.`)); return; }
+  S.renderP(el, P, player, dates, title, S.HE);
+};
+
+/* Draw the chart for any set of shots: P = { s: [[x10, y10, made, zone, gameIdx]], dates: [...] }.
+   WD = wording (his / their / opponents'), foot = extra text for the footnote. */
+S.renderP = (el, P, player, dates, title, WD, foot) => {
   const T = S.tally(P, dates);
   if (!T.fga) { el.append(H.el('p', 'sub', `${player} took no shots in the selected game${dates && dates.size === 1 ? '' : 's'}.`)); return; }
   const V = S.verdict(T), L = S.data().league || null;
@@ -117,7 +142,7 @@ S.render = (el, team, player, dates, title) => {
     const d = H.el('div', 'tile ' + (cls || '')); d.append(H.el('div', 'k', k));
     if (!r) { d.append(H.el('div', 'v', '—'), H.el('div', 'r', extra || `Not enough tries yet (needs ${V.minA}+ in a spot)`)); return d; }
     d.append(H.el('div', 'v', r.title));
-    d.append(H.el('div', 'r', `${r.fgm}/${r.fga} · ${S.pct(r.pct)} FG · ${r.share.toFixed(0)}% of his shots`));
+    d.append(H.el('div', 'r', `${r.fgm}/${r.fga} · ${S.pct(r.pct)} FG · ${r.share.toFixed(0)}% of ${WD.his} shots`));
     return d;
   };
   cards.append(card('Shoots the most from', V.most, 'most'), card('Best spot', V.best, 'best'), card('Weakest spot', V.weak, 'weak', V.best ? 'No clearly weaker spot' : undefined));
@@ -127,11 +152,20 @@ S.render = (el, team, player, dates, title) => {
   const bar = H.el('div', 'row shotbar');
   const btn = (txt, on, fn) => { const b = H.el('button', 'qbtn ghost' + (on ? ' on' : ''), txt); b.type = 'button'; b.setAttribute('aria-pressed', on ? 'true' : 'false'); b.addEventListener('click', fn); return b; };
   bar.append(
-    btn('Where he shoots', S.mode === 'vol', () => { S.mode = 'vol'; S.redraw(); }),
+    btn(WD.where, S.mode === 'vol', () => { S.mode = 'vol'; S.redraw(); }),
     btn('How well (FG%)', S.mode === 'acc', () => { S.mode = 'acc'; S.redraw(); }),
-    btn(S.dots ? 'Hide every shot' : 'Show every shot', S.dots, () => { S.dots = !S.dots; S.redraw(); })
+    btn('Every shot', S.mode === 'shots', () => { S.mode = 'shots'; S.redraw(); })
   );
   el.append(bar);
+  const SH = S.mode === 'shots';
+  if (SH) {
+    const bar2 = H.el('div', 'row shotbar');
+    bar2.append(
+      btn(`Makes (${T.fgm})`, S.made, () => { S.made = !S.made; if (!S.made && !S.miss) S.miss = true; S.redraw(); }),
+      btn(`Misses (${T.fga - T.fgm})`, S.miss, () => { S.miss = !S.miss; if (!S.made && !S.miss) S.made = true; S.redraw(); })
+    );
+    el.append(bar2);
+  }
 
   /* Court */
   const box = H.el('div', 'shotcourt'); el.append(box);
@@ -139,6 +173,11 @@ S.render = (el, team, player, dates, title) => {
   const svg = d3.select(box).append('svg').attr('width', '100%').attr('viewBox', `0 0 ${W} ${(S.Y1 - S.Y0) * W / 50}`)
     .attr('role', 'img').attr('aria-label', `Shot chart for ${player}: ${T.fga} shots in ${T.games} games. Most from ${V.most.name}.`);
   const C = S.courtSvg(svg, W);
+  if (SH) {
+    svg.style('transform', 'scaleY(-1)'); // basket at the top, like broadcast shot charts
+    svg.append('rect').attr('width', W).attr('height', (S.Y1 - S.Y0) * C.s).attr('rx', 4).style('fill', S.WOOD.floor);
+    svg.append('path').attr('d', C.lines.paint).style('fill', S.WOOD.paint);
+  }
   const maxShare = d3.max(T.z, (r) => r.share) || 1;
   const leagueAvg = (id) => (L && L[id] && L[id][0] ? L[id][1] / L[id][0] * 100 : null);
   const fill = (r) => {
@@ -151,34 +190,39 @@ S.render = (el, team, player, dates, title) => {
   const tip = d3.select(box).append('div').attr('class', 'tip').style('display', 'none');
   const show = (ev, r) => {
     const [px, py] = d3.pointer(ev, box), a = leagueAvg(r.id);
-    tip.style('display', null).text(`${r.name}: ${r.fgm}/${r.fga} (${S.pct(r.pct)}) · ${r.share.toFixed(0)}% of his shots` + (a != null && r.fga ? ` · all players in this data: ${a.toFixed(1)}%` : ''));
+    tip.style('display', null).text(`${r.name}: ${r.fgm}/${r.fga} (${S.pct(r.pct)}) · ${r.share.toFixed(0)}% of ${WD.his} shots` + (a != null && r.fga ? ` · all players in this data: ${a.toFixed(1)}%` : ''));
     const tw = tip.node().offsetWidth; tip.style('left', Math.max(0, Math.min(px + 10, box.clientWidth - tw)) + 'px').style('top', Math.max(0, py - 44) + 'px');
   };
   T.z.forEach((r) => {
-    C.zonePath(r.id).attr('class', 'zone').style('fill', fill(r)).style('fill-opacity', opac(r))
-      .style('stroke', 'var(--cds-chart-axis)').style('stroke-width', 0.75)
+    C.zonePath(r.id).attr('class', 'zone').style('fill', SH ? 'transparent' : fill(r)).style('fill-opacity', SH ? 0 : opac(r))
+      .style('stroke', SH ? 'none' : 'var(--cds-chart-axis)').style('stroke-width', 0.75)
       .on('pointermove', (ev) => show(ev, r)).on('pointerleave', () => tip.style('display', 'none')).on('click', (ev) => show(ev, r));
   });
   /* Court lines */
-  const ln = svg.append('g').attr('class', 'courtln').style('fill', 'none').style('stroke', 'var(--color-fg-muted)').style('stroke-width', 1.2).style('pointer-events', 'none');
+  /* Hot spot (drawn under the lines and shots) */
+  const hot = SH ? S.hotSpot(T.shots) : null;
+  if (hot) svg.append('circle').attr('cx', C.X(hot.x)).attr('cy', C.Y(hot.y)).attr('r', hot.r * C.s)
+    .style('fill', S.WOOD.hot).style('fill-opacity', 0.45).style('stroke', S.WOOD.hot).style('stroke-width', 1.5).style('pointer-events', 'none');
+  const ln = svg.append('g').attr('class', 'courtln').style('fill', 'none').style('stroke', SH ? S.WOOD.line : 'var(--color-fg-muted)').style('stroke-width', SH ? 2 : 1.2).style('pointer-events', 'none');
   ln.append('path').attr('d', C.lines.court);
   ln.append('path').attr('d', C.lines.three);
   ln.append('path').attr('d', C.lines.paint);
   ln.append('circle').attr('cx', C.X(0)).attr('cy', C.Y(14.25)).attr('r', 6 * C.s);
-  ln.append('circle').attr('cx', C.X(0)).attr('cy', C.Y(0)).attr('r', 0.75 * C.s).style('stroke', 'var(--color-bad)');
+  ln.append('circle').attr('cx', C.X(0)).attr('cy', C.Y(0)).attr('r', 0.75 * C.s).style('stroke', SH ? S.WOOD.line : 'var(--color-bad)');
+  ln.append('path').attr('d', `M${C.X(-4)},${C.Y(0)}A${4 * C.s},${4 * C.s} 0 0 1 ${C.X(4)},${C.Y(0)}`);
   ln.append('line').attr('x1', C.X(-3)).attr('x2', C.X(3)).attr('y1', C.Y(-1)).attr('y2', C.Y(-1)).style('stroke-width', 2);
-  /* Every shot */
-  if (S.dots) {
+  /* Every shot: blue dot = made, red square = missed */
+  if (SH) {
     const dg = svg.append('g').attr('clip-path', C.clipCourt).style('pointer-events', 'none');
-    const r = Math.max(2, C.s * 0.45);
-    T.shots.forEach((sh) => {
+    const r = Math.max(2, C.s * 0.55 * Math.min(1, Math.sqrt(150 / T.fga))); // smaller dots when there are lots of shots (team charts)
+    T.shots.filter((sh) => sh[3] >= 0 && (sh[2] ? S.made : S.miss)).forEach((sh) => {
       const x = C.X(sh[0] / 10), y = C.Y(sh[1] / 10);
-      if (sh[2]) dg.append('circle').attr('cx', x).attr('cy', y).attr('r', r).style('fill', 'none').style('stroke', 'var(--color-ok)').style('stroke-width', 1.5);
-      else dg.append('path').attr('d', `M${x - r},${y - r}L${x + r},${y + r}M${x - r},${y + r}L${x + r},${y - r}`).style('stroke', 'var(--color-bad)').style('stroke-width', 1.4);
+      if (sh[2]) dg.append('circle').attr('cx', x).attr('cy', y).attr('r', r).style('fill', S.WOOD.make).style('stroke', '#ffffff').style('stroke-width', 1);
+      else dg.append('rect').attr('x', x - r).attr('y', y - r).attr('width', 2 * r).attr('height', 2 * r).style('fill', S.WOOD.miss).style('stroke', '#ffffff').style('stroke-width', 0.75);
     });
   }
   /* Zone labels */
-  const lab = svg.append('g').style('pointer-events', 'none').attr('text-anchor', 'middle');
+  const lab = svg.append('g').style('pointer-events', 'none').attr('text-anchor', 'middle').style('display', SH ? 'none' : null);
   const fs = Math.max(9, Math.min(13, C.s * 1.3));
   T.z.forEach((r) => {
     if (!r.fga) return;
@@ -190,10 +234,11 @@ S.render = (el, team, player, dates, title) => {
     t.append('tspan').attr('x', x).attr('dy', '1.15em').text(corner ? Math.round(r.pct) + '%' : S.pct(r.pct));
   });
   /* Legend */
-  el.append(H.el('p', 'sub', S.mode === 'vol'
-    ? 'Darker blue = more of his shots come from there. Numbers are makes/attempts and FG%. Tap a zone for details.'
+  el.append(H.el('p', 'sub', SH
+    ? `Blue dot = made · red square = missed · shaded circle = where ${WD.most} the most${hot ? ` (${hot.n} of ${WD.his} ${T.fga} shots, ${hot.made} made)` : ''}. Tap anywhere for that zone's numbers.`
+    : S.mode === 'vol'
+    ? `Darker blue = more of ${WD.his} shots come from there. Numbers are makes/attempts and FG%. Tap a zone for details.`
     : 'Green = 3+ points better than all players in this data from that spot · red = 3+ points worse · grey = about average. Tap a zone for details.'));
-  if (S.dots) el.append(H.el('p', 'sub', 'Green circle = made · red × = missed.'));
 
   /* Table */
   const w = H.el('div', 'tw'), tb = H.el('table', 'shottab');
@@ -211,10 +256,47 @@ S.render = (el, team, player, dates, title) => {
   tr.append(H.el('td', null, 'Total' + (T.back ? ` (${T.back} backcourt heave${T.back === 1 ? "" : "s"} not counted)` : '')), H.el('td', null, String(T.fgm)), H.el('td', null, String(T.fga)), H.el('td', null, S.pct(tp)), H.el('td', null, '100%'), H.el('td', null, ''));
   bd.append(tr); tb.append(bd); w.append(tb); el.append(w);
   const meta = S.data().meta || {};
-  el.append(H.el('p', 'sub', `${T.fga} field-goal attempts over ${T.games} game${T.games === 1 ? '' : 's'}. Source: ${meta.source || 'NBA.com shot locations'}${meta.through ? ', through ' + PL.fmtDate(meta.through) : ''}.`));
+  el.append(H.el('p', 'sub', `${T.fga} field-goal attempts over ${T.games} game${T.games === 1 ? '' : 's'}${foot ? ' ' + foot : ''}. Source: ${meta.source || 'NBA.com shot locations'}${meta.through ? ', through ' + PL.fmtDate(meta.through) : ''}.`));
 };
 
-S.redraw = () => ['q_shots', 'pl_shots'].forEach((n) => dash.draw(n));
+S.redraw = () => ['q_shots', 'pl_shots', 'def_shots', 'off_shots'].forEach((n) => dash.draw(n));
+
+/* Team shot charts (Teams tab).
+   Offense = every shot by the team's players in the shot data (their last 10 games).
+   Defense = every shot opponents took AGAINST the team: each opponent's shots on dates it played this team
+   (who played whom comes from data/players_last10.json). */
+S.teamShots = (team, side) => {
+  const D = S.data(); if (!D) return null;
+  const opp = new Map((H.rows('lakers_log') || []).map((r) => [r.team + '|' + r.date, r.opp]));
+  const dates = [], di = new Map(), s = [], players = new Set();
+  const idx = (k) => { if (!di.has(k)) { di.set(k, dates.length); dates.push(k); } return di.get(k); };
+  Object.entries(D.players).forEach(([key, P]) => {
+    const t = key.split('|')[0];
+    if (side === 'off' && t !== team) return;
+    P.s.forEach((sh) => {
+      const d = P.dates[sh[4]];
+      if (side === 'def' && opp.get(t + '|' + d) !== team) return;
+      s.push([sh[0], sh[1], sh[2], sh[3], idx(d)]);
+      players.add(key);
+    });
+  });
+  return { s, dates, players: players.size };
+};
+S.TEAM_W = { off: { his: 'their', where: 'Where they shoot', most: 'they shoot' }, def: { his: 'opponents\'', where: 'Where opponents shoot', most: 'opponents shoot' } };
+['def', 'off'].forEach((side) => {
+  dash.draw(side + '_shots', (el) => {
+    el.replaceChildren();
+    const team = H.sel && H.sel[side]; if (!team) return;
+    const name = ((H.rows('teams') || []).find((r) => r.team === team) || {}).name || team;
+    el.append(H.el('h3', null, side === 'off' ? `${name} shot chart (last 10 games)` : `Shots against ${name} (last 10 games)`));
+    if (S.notReady(el)) return;
+    const P = S.teamShots(team, side);
+    if (!P || !P.s.length) { el.append(H.el('p', 'sub', side === 'off' ? `No shot locations on file for ${name} players yet.` : `No opponent shot locations on file against ${name} yet.`)); return; }
+    S.renderP(el, P, side === 'off' ? name : `${name}'s opponents`, null, null, S.TEAM_W[side], `by ${P.players} ${side === 'off' ? name : 'opposing'} players`);
+  });
+});
+const setTeam = H.setTeam;
+H.setTeam = (v) => { setTeam(v); dash.draw('def_shots'); dash.draw('off_shots'); };
 
 dash.draw('q_shots', (el) => {
   const A = PL.qPlayer && PL.qPlayer();
